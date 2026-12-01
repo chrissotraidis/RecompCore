@@ -2871,20 +2871,22 @@ static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& pa
 
   // The sun shadow map, before each pass of the EFB (the HD look's effects
   // come after the scene, which can take more than one pass).
-  static uint64_t sunMapFrame = UINT64_MAX;
+  // With post_fx::sun_map_reuse() an in-between frame takes the map its real frame drew (encoded just before
+  // it) and that frame's matrices, and draws none: the map lies in the world, so the in-between camera's
+  // lookups find the scenery's shadows where they are.
+  static frame_interp::RealFrameShare sunMapShare;
   static post_fx::SunMap sunMap;
 #ifdef AURORA_ENABLE_GXCORE
   if (post_fx::sun_shadow_map_enabled() && efbPass && passInfo.msaaSamples == 1) {
-    const bool first = sunMapFrame != frameKey;
-    if (first) {
+    const bool first = sunMapShare.begin(frameKey, frame.gameFrame, frame_interp::encoding_interpolated(),
+                                         post_fx::sun_map_reuse(), sunMap.valid);
+    if (first && !sunMapShare.taken)
       sunMap = post_fx::sun_map(frame_camera(frame, frameKey));
-      sunMapFrame = frameKey;
-    }
-    if (sunMap.valid)
+    if (sunMap.valid && !sunMapShare.taken)
       encode_sun_map(cmd, passInfo, sunMap, first);
   }
 #endif
-  const post_fx::SunMap* frameSunMap = sunMapFrame == frameKey && sunMap.valid ? &sunMap : nullptr;
+  const post_fx::SunMap* frameSunMap = sunMapShare.frameKey == frameKey && sunMap.valid ? &sunMap : nullptr;
 
 #ifdef AURORA_ENABLE_GXCORE
   // Wind Waker HD's character light (gxcore_draw.hpp begin_actor_light_pass()): in the scene's own passes,

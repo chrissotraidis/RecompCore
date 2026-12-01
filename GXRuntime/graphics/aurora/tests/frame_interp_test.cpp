@@ -1728,6 +1728,37 @@ int main() {
     fi::set_centre_grid(fi::CentreGrid::On);
   }
 
+  {
+    // What an in-between frame takes from its real frame instead of making
+    // its own (the sun shadow map): only with the switch, only what the real
+    // frame of its own game frame made, and only while that is what is held.
+    fi::RealFrameShare share;
+    // The switch off: every frame makes its own.
+    CHECK(share.begin(10, 5, false, false, false) && !share.taken); // real frame, game frame 5
+    CHECK(share.begin(11, 5, true, false, true) && !share.taken);   // its in-between frame
+    // On: the real frame makes it, each of its in-between frames takes it,
+    // at every pass.
+    share = {};
+    CHECK(share.begin(20, 7, false, true, false) && !share.taken);
+    CHECK(!share.begin(20, 7, false, true, true) && !share.taken); // the real frame's second pass
+    CHECK(share.begin(21, 7, true, true, true) && share.taken);
+    CHECK(!share.begin(21, 7, true, true, true) && share.taken); // a later pass of the same frame
+    CHECK(share.begin(22, 7, true, true, true) && share.taken);  // the second step at 120 Hz
+    // The next game frame's real frame makes its own again.
+    CHECK(share.begin(30, 8, false, true, true) && !share.taken);
+    CHECK(share.begin(31, 8, true, true, true) && share.taken);
+    // What the real frame made is not usable (no map: the sun too low): its
+    // in-between frame makes its own, and the step after it must not take
+    // that for the real frame's.
+    CHECK(share.begin(40, 9, false, true, true) && !share.taken);
+    CHECK(share.begin(41, 9, true, true, false) && !share.taken);
+    CHECK(share.begin(42, 9, true, true, true) && !share.taken);
+    // An in-between frame whose real frame was not begun here (another game
+    // frame's is held) makes its own.
+    CHECK(share.begin(50, 10, false, true, true) && !share.taken);
+    CHECK(share.begin(61, 11, true, true, true) && !share.taken);
+  }
+
   if (g_failures == 0)
     std::puts("frame_interp_test: all checks passed");
   return g_failures == 0 ? 0 : 1;
