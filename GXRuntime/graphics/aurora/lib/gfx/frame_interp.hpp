@@ -35,6 +35,16 @@ namespace aurora::gfx::frame_interp {
 bool enabled() noexcept;
 void set_enabled(bool enabled) noexcept;
 
+// How copies paired by their centre find their copy in the frame before
+// (DOL_AURORA_FRAME_INTERP_CENTRE_GRID): through a grid of where they are (On,
+// the default), by scanning every copy (Off, "0"), or both, the scan's pick
+// used and the draws the grid picks otherwise counted (Verify, "verify").
+enum class CentreGrid { Off, On, Verify };
+void set_centre_grid(CentreGrid mode) noexcept;
+// In Verify: the draws both paired, and those the grid paired otherwise.
+uint64_t centre_grid_checks() noexcept;
+uint64_t centre_grid_mismatches() noexcept;
+
 // In-between frames per game frame: 1 (60 Hz from 30) or 3 (120 Hz), at
 // t = step / (steps + 1). A change takes effect at the next game frame;
 // frame_steps() is the recording frame's.

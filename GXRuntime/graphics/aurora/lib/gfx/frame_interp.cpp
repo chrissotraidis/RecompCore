@@ -216,6 +216,29 @@ absl::flat_hash_map<uint64_t, uint32_t> g_cellHead; // (key, cell) -> first copy
 std::vector<uint32_t> g_cellNext;                   // per previous record: next in its cell + 1
 std::vector<std::array<float, 3>> g_carried;        // per previous record: where the camera carries it
 absl::flat_hash_set<uint64_t> g_griddedKeys;
+// The previous frame's copies that have a centre, per key, in a grid of cubes
+// as wide as the farthest any of them can be paired by centre (match_draw()),
+// built the first time a key is paired by centre in a frame: the wave crests
+// at sea are hundreds of copies of one model, and scanning every one of them
+// for each was most of the in-between frames' CPU time there. A key with fewer
+// copies than kCentreGridMin keeps the scan.
+constexpr double kCentreReach = 1000.0; // world units; the boat under full sail goes 100 a frame
+constexpr size_t kCentreGridMin = 16;
+constexpr double kCentreGridFar = 1e12; // a centre farther out keeps the scan (no cube index for it)
+absl::flat_hash_map<uint64_t, uint32_t> g_centreHead; // (key, cube) -> first copy + 1
+std::vector<uint32_t> g_centreNext;                   // per previous record: next in its cube + 1
+absl::flat_hash_map<uint64_t, double> g_centreCube;   // key -> its cubes' side (0: the scan)
+CentreGrid centre_grid_from_env() {
+  const char* value = std::getenv("DOL_AURORA_FRAME_INTERP_CENTRE_GRID");
+  if (value == nullptr || value[0] == '\0')
+    return CentreGrid::On;
+  if (std::strcmp(value, "verify") == 0)
+    return CentreGrid::Verify;
+  return value[0] == '0' ? CentreGrid::Off : CentreGrid::On;
+}
+std::atomic<int> g_centreGrid{static_cast<int>(centre_grid_from_env())};
+std::atomic<uint64_t> g_centreChecks{0};
+std::atomic<uint64_t> g_centreMismatches{0};
 // The constants of the last draw found new in view: the other parts of that
 // copy (grass is nine draws with one matrix) are new too.
 uint32_t g_newInView = UINT32_MAX;
@@ -575,6 +598,46 @@ size_t find_carried(uint64_t key, const float here[][4], size_t first, size_t co
     }
   }
   return pick;
+}
+
+// The copies of `key` (g_previousIndex[first, first + count)) that have a
+// centre, into the centre grid, and its cubes' side in `cube`. The side is the
+// largest distance at which match_draw() can pair any of them, plus a margin
+// for rounding, so a copy it can pair lies in the draw's cube or one beside it.
+// False (the scan) for a key with a copy too far out or of no finite size.
+bool grid_centres(uint64_t key, size_t first, size_t count, double& cube) {
+  if (const auto found = g_centreCube.find(key); found != g_centreCube.end()) {
+    cube = found->second;
+    return cube > 0.0;
+  }
+  double reach = 0.0;
+  bool usable = true;
+  for (size_t i = first; i < first + count && usable; ++i) {
+    const Record& copy = g_previousIndex[i];
+    if (!copy.haveCentre)
+      continue;
+    usable = std::isfinite(copy.radius);
+    for (int r = 0; r < 3; ++r)
+      usable = usable && std::fabs(copy.centre[r]) <= kCentreGridFar;
+    reach = std::max(reach, std::min(kCentreReach, 25.0 + 0.5 * double(copy.radius)));
+  }
+  cube = usable ? reach * 1.001 + 1.0 : 0.0;
+  g_centreCube.emplace(key, cube);
+  if (!usable)
+    return false;
+  if (g_centreNext.size() < g_previousIndex.size())
+    g_centreNext.resize(g_previousIndex.size());
+  for (size_t i = first; i < first + count; ++i) {
+    const Record& copy = g_previousIndex[i];
+    if (!copy.haveCentre)
+      continue;
+    uint32_t& head = g_centreHead[cell_key(key, static_cast<int64_t>(std::floor(copy.centre[0] / cube)),
+                                           static_cast<int64_t>(std::floor(copy.centre[1] / cube)),
+                                           static_cast<int64_t>(std::floor(copy.centre[2] / cube)))];
+    g_centreNext[i] = head;
+    head = static_cast<uint32_t>(i + 1);
+  }
+  return true;
 }
 
 double step_weight(int step);
@@ -1315,6 +1378,9 @@ void log_counts() {
 
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
 void set_enabled(bool enabled) noexcept { g_enabled.store(enabled, std::memory_order_relaxed); }
+void set_centre_grid(CentreGrid mode) noexcept { g_centreGrid.store(static_cast<int>(mode), std::memory_order_relaxed); }
+uint64_t centre_grid_checks() noexcept { return g_centreChecks.load(std::memory_order_relaxed); }
+uint64_t centre_grid_mismatches() noexcept { return g_centreMismatches.load(std::memory_order_relaxed); }
 
 static bool screen_space_sprite(const gxc::DrawPlan& plan) noexcept {
   return plan.match_direct_position && plan.constants.projection[3][2] == 0.f &&
@@ -1952,11 +2018,11 @@ static const gxc::VertexShaderConstants* match_draw(uint64_t key, uint64_t usedM
     // in-between frames went from solid toward alpha 1. A copy's colours count
     // as well: one level of colour difference weighs as one unit of distance.
     // So does its size: the rings of a ripple share a centre.
-    constexpr double kCentreReach = 1000.0; // world units; the boat under full sail goes 100 a frame
-    double best = HUGE_VAL;
-    for (size_t i = 0; i < candidates; ++i) {
+    // Scored alike by the scan and the grid; on a tie the copy listed first,
+    // which the scan, going in order, keeps.
+    const auto consider = [&](size_t i, double& best, size_t& chosenCopy) {
       if (!copies[i].haveCentre || copies[i].centreConsumed)
-        continue;
+        return;
       double d = 0.0;
       for (unsigned r = 0; r < 3; ++r) {
         const double e = double(centred->centre[r]) - copies[i].centre[r];
@@ -1969,16 +2035,54 @@ static const gxc::VertexShaderConstants* match_draw(uint64_t key, uint64_t usedM
       // after it the one behind it, so the whole trail went back a ring in
       // the in-between frames each time one was born.
       if (d > std::min(kCentreReach, 25.0 + 0.5 * std::min<double>(centred->radius, copies[i].radius)))
-        continue;
+        return;
       if (pixel != nullptr && copies[i].pixel != kNoSamples) {
         const gxc::PixelShaderConstants& then = g_frames[g_current ^ 1u].pixels[copies[i].pixel];
         for (int r = 0; r < 4; ++r)
           for (int c = 0; c < 4; ++c)
             d += std::abs(pixel->colors[r][c] - then.colors[r][c]) + std::abs(pixel->kcolors[r][c] - then.kcolors[r][c]);
       }
-      if (d < best) {
+      if (d < best || (d == best && chosenCopy < candidates && i < chosenCopy)) {
         best = d;
-        pick = i;
+        chosenCopy = i;
+      }
+    };
+    const size_t first = static_cast<size_t>(range.first - g_previousIndex.begin());
+    const auto mode = static_cast<CentreGrid>(g_centreGrid.load(std::memory_order_relaxed));
+    bool inReach = true;
+    for (int r = 0; r < 3; ++r)
+      inReach = inReach && std::fabs(centred->centre[r]) <= kCentreGridFar;
+    double cube = 0.0;
+    const bool gridded =
+        mode != CentreGrid::Off && candidates >= kCentreGridMin && inReach && grid_centres(key, first, candidates, cube);
+    if (!gridded || mode == CentreGrid::Verify) {
+      double best = HUGE_VAL;
+      for (size_t i = 0; i < candidates; ++i)
+        consider(i, best, pick);
+    }
+    if (gridded) {
+      double best = HUGE_VAL;
+      size_t gridPick = candidates;
+      int64_t at[3];
+      for (int r = 0; r < 3; ++r)
+        at[r] = static_cast<int64_t>(std::floor(centred->centre[r] / cube));
+      for (int64_t dx = -1; dx <= 1; ++dx)
+        for (int64_t dy = -1; dy <= 1; ++dy)
+          for (int64_t dz = -1; dz <= 1; ++dz) {
+            const auto it = g_centreHead.find(cell_key(key, at[0] + dx, at[1] + dy, at[2] + dz));
+            for (uint32_t link = it == g_centreHead.end() ? 0u : it->second; link != 0u;
+                 link = g_centreNext[link - 1]) {
+              const size_t index = link - 1;
+              if (index >= first && index < first + candidates) // another key's cube that hashed alike
+                consider(index - first, best, gridPick);
+            }
+          }
+      if (mode == CentreGrid::Verify) {
+        g_centreChecks.fetch_add(1, std::memory_order_relaxed);
+        if (gridPick != pick)
+          g_centreMismatches.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        pick = gridPick;
       }
     }
     if (pick < candidates)
@@ -2823,6 +2927,13 @@ void end_game_frame() noexcept {
   g_keys.reserve(keys);
   g_cellHead.clear();
   g_griddedKeys.clear();
+  g_centreHead.clear();
+  g_centreCube.clear();
+  if (static_cast<CentreGrid>(g_centreGrid.load(std::memory_order_relaxed)) == CentreGrid::Verify &&
+      g_framesSeen % 600 == 0)
+    std::fprintf(stderr, "[frame-interp] centre grid verify: checks=%llu mismatches=%llu\n",
+                 static_cast<unsigned long long>(g_centreChecks.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_centreMismatches.load(std::memory_order_relaxed)));
   g_havePredicted = g_leadingMotion >= 0 && g_motions[g_leadingMotion].votes >= kMinMotionVotes;
   if (g_havePredicted) {
     g_predicted = g_motions[g_leadingMotion];
