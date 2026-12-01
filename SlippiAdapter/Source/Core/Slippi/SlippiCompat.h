@@ -37,7 +37,7 @@ inline const Info<bool> SLIPPI_ENABLE_SEEK{{System::Main, "Slippi", "EnableSeek"
 }
 namespace SlippiCompat {
 inline Slippi::Config& RuntimeConfig() { static Slippi::Config value{Melee::Version::NTSC}; return value; }
-inline const std::string& Version() { static const std::string value="3.6.4+meleepad.probe"; return value; }
+inline const std::string& Version() { static const std::string value="3.7.0+meleepad"; return value; }
 inline std::string UserDirectory() { return File::GetUserPath(D_USER_IDX) + "Slippi/"; }
 inline u64 FileModificationTime(const std::string& path) {
   std::error_code error; const auto time=std::filesystem::last_write_time(path,error);
