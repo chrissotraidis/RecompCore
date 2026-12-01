@@ -1686,8 +1686,9 @@ int main() {
     };
     std::vector<Ring> a, b;
     for (int round = 0; round < 12; ++round) {
-      // Sparse to crowded: a few copies to a cube, then dozens.
-      scene(400 + 100 * round, round % 2 == 0 ? 4000.0 : 600.0, a, b);
+      // Sparse to crowded: a few copies to a cube, then dozens; enough copies
+      // (600 and up) that a draw's search takes fewer cubes than a quarter of them.
+      scene(600 + 100 * round, round % 2 == 0 ? 4000.0 : 600.0, a, b);
       fi::set_centre_grid(fi::CentreGrid::Verify);
       const uint64_t checks = fi::centre_grid_checks(), mismatches = fi::centre_grid_mismatches();
       play(a, b, nullptr);
