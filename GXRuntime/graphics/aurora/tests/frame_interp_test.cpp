@@ -1687,7 +1687,7 @@ int main() {
     std::vector<Ring> a, b;
     for (int round = 0; round < 12; ++round) {
       // Sparse to crowded: a few copies to a cube, then dozens.
-      scene(60 + 40 * round, round % 2 == 0 ? 2000.0 : 300.0, a, b);
+      scene(400 + 100 * round, round % 2 == 0 ? 4000.0 : 600.0, a, b);
       fi::set_centre_grid(fi::CentreGrid::Verify);
       const uint64_t checks = fi::centre_grid_checks(), mismatches = fi::centre_grid_mismatches();
       play(a, b, nullptr);
@@ -1704,13 +1704,13 @@ int main() {
 
     // At the cubes' edges: one pair just inside the pairing distance and one
     // just outside it, each across a cube boundary. The rings' radius r gives
-    // a mean vertex distance of r·√2; the cube side is the bound plus 0.1 %
-    // and a unit.
+    // a mean vertex distance of r·√2; with every copy that size, the cube side
+    // is the pairing distance.
     const double r = 10.0, meanDistance = r * std::sqrt(2.0);
-    const double bound = 25.0 + 0.5 * meanDistance, cube = bound * 1.001 + 1.0;
+    const double bound = 25.0 + 0.5 * meanDistance, cube = bound;
     a.clear();
-    for (int i = 0; i < 20; ++i) // other copies, far away, to pass the grid's threshold
-      a.push_back({5000.0 + 200.0 * i, 0, -400, r});
+    for (int i = 0; i < 600; ++i) // other copies, far away, so the grid is used
+      a.push_back({5000.0 + 200.0 * (i % 30), 200.0 * (i / 30), -400, r});
     a.push_back({3 * cube - 0.25 * bound, 0, -400, r});  // pairs with the first below
     a.push_back({-3 * cube - 0.25 * bound, 0, -400, r}); // too far from the second
     b = {{3 * cube + 0.75 * bound - 0.01, 0, -400, r}, {-3 * cube + 0.75 * bound + 0.01, 0, -400, r}};
@@ -1720,7 +1720,9 @@ int main() {
     CHECK(edge.size() == 2 && !edge[0].empty() && edge[1].empty());
     fi::set_centre_grid(fi::CentreGrid::Verify);
     const uint64_t edgeMismatches = fi::centre_grid_mismatches();
+    const uint64_t edgeChecks = fi::centre_grid_checks();
     play(a, b, nullptr);
+    CHECK(fi::centre_grid_checks() - edgeChecks == 2); // both through the grid
     CHECK(fi::centre_grid_mismatches() == edgeMismatches);
     fi::set_centre_grid(fi::CentreGrid::On);
   }
