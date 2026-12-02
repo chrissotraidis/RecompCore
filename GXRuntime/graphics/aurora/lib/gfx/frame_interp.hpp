@@ -35,6 +35,40 @@ namespace aurora::gfx::frame_interp {
 bool enabled() noexcept;
 void set_enabled(bool enabled) noexcept;
 
+// How copies paired by their centre find their copy in the frame before
+// (DOL_AURORA_FRAME_INTERP_CENTRE_GRID): through a grid of where they are (On,
+// the default), by scanning every copy (Off, "0"), or both, the scan's pick
+// used and the draws the grid picks otherwise counted (Verify, "verify").
+enum class CentreGrid { Off, On, Verify };
+void set_centre_grid(CentreGrid mode) noexcept;
+// In Verify: the draws both paired, and those the grid paired otherwise.
+uint64_t centre_grid_checks() noexcept;
+uint64_t centre_grid_mismatches() noexcept;
+
+// What a game frame's real frame made that its in-between frames may take as
+// it is instead of making their own (the sun shadow map, common.cpp render()).
+// The real frame is encoded first, then its in-between frames. begin() at each
+// pass of a frame: true at the frame's first pass, and `taken` says whether
+// this frame takes the real frame's. An in-between frame takes it when
+// `allowed` (the switch), `held` (what the real frame made is usable) and the
+// real frame last begun was its own game frame's; one that makes its own
+// replaces what is held, so the frames after it don't take that for the real
+// frame's.
+struct RealFrameShare {
+  uint64_t frameKey = UINT64_MAX;  // the frame (real or in-between) last begun
+  uint64_t gameFrame = UINT64_MAX; // the game frame whose real frame made what is held
+  bool taken = false;              // the frame last begun takes the real frame's
+  bool begin(uint64_t key, uint64_t game, bool between, bool allowed, bool held) noexcept {
+    if (key == frameKey)
+      return false;
+    frameKey = key;
+    taken = between && allowed && held && game == gameFrame;
+    if (!taken)
+      gameFrame = between ? UINT64_MAX : game;
+    return true;
+  }
+};
+
 // In-between frames per game frame: 1 (60 Hz from 30) or 3 (120 Hz), at
 // t = step / (steps + 1). A change takes effect at the next game frame;
 // frame_steps() is the recording frame's.

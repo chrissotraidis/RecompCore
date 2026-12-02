@@ -261,6 +261,12 @@ struct SunMap {
   bool valid = false;
 };
 SunMap sun_map(const Camera& camera) noexcept;
+// Smooth Motion's in-between frames look up the sun shadow map their real frame drew instead of drawing their own
+// (DOL_AURORA_FRAME_INTERP_SUN_MAP_REUSE=1 or set_sun_map_reuse(); off by default). The map lies in the
+// world, so the scenery's shadows are the same; what moved between the two frames casts from where the real frame
+// has it, half a game frame ahead of where the in-between frame draws it.
+bool sun_map_reuse() noexcept;
+void set_sun_map_reuse(bool on) noexcept;
 // The characters' shadow pre-pass for the scene pass about to be encoded (common.cpp render(), after the sea mask
 // is drawn for it, before the pass): Wind Waker HD's shadow pre-pass from the sea mask's depth, the map's shadow at
 // half the size blurred (mip 0), and mip 1 (a blurred eighth-size copy brought back up), with no blend with the

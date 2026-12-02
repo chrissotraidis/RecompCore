@@ -99,6 +99,8 @@ wgpu::BindGroupLayout g_effectCoverLayout[8];
 // settings are in the environment by then. Whether this frame's mask was drawn so (g_effectMaskSmall).
 int g_effectMaskFast = -1;
 bool g_effectMaskSmall = false;
+// Smooth Motion's in-between frames take their real frame's sun shadow map (sun_map_reuse(), opt-in): -1 until read.
+int g_sunMapReuse = -1;
 wgpu::Texture g_effectSmallDepth;
 wgpu::TextureView g_effectSmallDepthView;
 wgpu::RenderPipeline g_effectSmallDepthPass;
@@ -6021,6 +6023,16 @@ wgpu::TextureView sea_mask_depth(const wgpu::Extent3D& sceneSize) {
   sea_mask_target(sceneSize);
   return g_seaMaskDepthView;
 }
+
+bool sun_map_reuse() noexcept {
+  if (g_sunMapReuse < 0) {
+    const char* env = std::getenv("DOL_AURORA_FRAME_INTERP_SUN_MAP_REUSE");
+    g_sunMapReuse = env != nullptr && env[0] != '\0' && env[0] != '0' ? 1 : 0;
+  }
+  return g_sunMapReuse != 0;
+}
+
+void set_sun_map_reuse(bool on) noexcept { g_sunMapReuse = on ? 1 : 0; }
 
 bool effect_mask_fast() noexcept {
   if (g_effectMaskFast < 0) {

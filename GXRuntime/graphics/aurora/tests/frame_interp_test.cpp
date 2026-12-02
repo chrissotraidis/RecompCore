@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace fi = aurora::gfx::frame_interp;
 namespace gxc = gxruntime::gxcore;
@@ -1614,6 +1615,148 @@ int main() {
     after = fi::stats();
     CHECK(after.pooled - start.pooled == 2);
     CHECK(after.blended - start.blended == 1);
+  }
+
+  {
+    // Copies paired by their centre (ripple rings, wave crests) find their copy
+    // through a grid once a key has many: it must pick the copy the scan over
+    // all of them picks, ties included.
+    fi::set_enabled(true);
+    fi::set_steps(1);
+    static const uint8_t ripplePayload[] = {0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5};
+    const auto ring = [](double x, double y, double z, double r) {
+      gxc::DrawPlan plan;
+      plan.match_payload = ripplePayload;
+      plan.match_payload_size = sizeof(ripplePayload);
+      plan.match_primitive = 0x80;
+      plan.match_direct_position = true;
+      plan.vertex_count = 4;
+      plan.tex_address = 0x4567;
+      plan.vertices.assign(4 * gxc::kVertexFloats, 0.f);
+      const float corners[4][2] = {{-1, 1}, {1, 1}, {1, -1}, {-1, -1}};
+      for (int i = 0; i < 4; ++i) {
+        float* v = plan.vertices.data() + i * gxc::kVertexFloats + gxc::kVertexPosOffset / sizeof(float);
+        v[0] = float(x + corners[i][0] * r);
+        v[1] = float(y + corners[i][1] * r);
+        v[2] = float(z);
+      }
+      return plan;
+    };
+    const auto identity = draw_at(0, 0, 0);
+    uint64_t seed = 0x2545F4914F6CDD1Dull;
+    const auto random = [&](double lo, double hi) {
+      seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+      return lo + (hi - lo) * double(seed >> 11) / double(1ull << 53);
+    };
+    struct Ring {
+      double x, y, z, r;
+    };
+    // Frame A: rings in a field, some twice (a tie); frame B: each moved a
+    // little, some gone, some new, in another order.
+    const auto scene = [&](int count, double field, std::vector<Ring>& a, std::vector<Ring>& b) {
+      a.clear();
+      b.clear();
+      for (int i = 0; i < count; ++i) {
+        a.push_back({random(0, field), random(0, field), -400.0 + random(-30, 30), random(0.5, 40)});
+        if (i % 17 == 0)
+          a.push_back(a.back());
+      }
+      for (const Ring& was : a) {
+        if (random(0, 1) < 0.1)
+          continue;
+        b.push_back({was.x + random(-12, 12), was.y + random(-12, 12), was.z + random(-3, 3), was.r * random(0.8, 1.25)});
+      }
+      for (int i = 0; i < count / 10; ++i)
+        b.push_back({random(0, field), random(0, field), -400.0, random(0.5, 40)});
+      for (size_t i = b.size(); i > 1; --i)
+        std::swap(b[i - 1], b[size_t(random(0, double(i)))]);
+    };
+    const auto play = [&](const std::vector<Ring>& a, const std::vector<Ring>& b, std::vector<std::vector<float>>* out) {
+      fi::end_game_frame();
+      fi::end_game_frame();
+      for (const Ring& ring_ : a)
+        blend_plan(ring(ring_.x, ring_.y, ring_.z, ring_.r), identity);
+      fi::end_game_frame();
+      for (const Ring& ring_ : b) {
+        blend_plan(ring(ring_.x, ring_.y, ring_.z, ring_.r), identity);
+        const float* p = fi::blended_positions();
+        if (out != nullptr)
+          out->push_back(p == nullptr ? std::vector<float>{} : std::vector<float>(p, p + 12));
+      }
+    };
+    std::vector<Ring> a, b;
+    for (int round = 0; round < 12; ++round) {
+      // Sparse to crowded: a few copies to a cube, then dozens; enough copies
+      // (600 and up) that a draw's search takes fewer cubes than a quarter of them.
+      scene(600 + 100 * round, round % 2 == 0 ? 4000.0 : 600.0, a, b);
+      fi::set_centre_grid(fi::CentreGrid::Verify);
+      const uint64_t checks = fi::centre_grid_checks(), mismatches = fi::centre_grid_mismatches();
+      play(a, b, nullptr);
+      CHECK(fi::centre_grid_checks() - checks >= b.size() / 2); // the grid was used
+      CHECK(fi::centre_grid_mismatches() == mismatches);
+      // And what is drawn is the same with the grid as with the scan.
+      std::vector<std::vector<float>> withGrid, withScan;
+      fi::set_centre_grid(fi::CentreGrid::On);
+      play(a, b, &withGrid);
+      fi::set_centre_grid(fi::CentreGrid::Off);
+      play(a, b, &withScan);
+      CHECK(withGrid == withScan);
+    }
+
+    // At the cubes' edges: one pair just inside the pairing distance and one
+    // just outside it, each across a cube boundary. The rings' radius r gives
+    // a mean vertex distance of r·√2; with every copy that size, the cube side
+    // is the pairing distance.
+    const double r = 10.0, meanDistance = r * std::sqrt(2.0);
+    const double bound = 25.0 + 0.5 * meanDistance, cube = bound;
+    a.clear();
+    for (int i = 0; i < 600; ++i) // other copies, far away, so the grid is used
+      a.push_back({5000.0 + 200.0 * (i % 30), 200.0 * (i / 30), -400, r});
+    a.push_back({3 * cube - 0.25 * bound, 0, -400, r});  // pairs with the first below
+    a.push_back({-3 * cube - 0.25 * bound, 0, -400, r}); // too far from the second
+    b = {{3 * cube + 0.75 * bound - 0.01, 0, -400, r}, {-3 * cube + 0.75 * bound + 0.01, 0, -400, r}};
+    std::vector<std::vector<float>> edge;
+    fi::set_centre_grid(fi::CentreGrid::On);
+    play(a, b, &edge);
+    CHECK(edge.size() == 2 && !edge[0].empty() && edge[1].empty());
+    fi::set_centre_grid(fi::CentreGrid::Verify);
+    const uint64_t edgeMismatches = fi::centre_grid_mismatches();
+    const uint64_t edgeChecks = fi::centre_grid_checks();
+    play(a, b, nullptr);
+    CHECK(fi::centre_grid_checks() - edgeChecks == 2); // both through the grid
+    CHECK(fi::centre_grid_mismatches() == edgeMismatches);
+    fi::set_centre_grid(fi::CentreGrid::On);
+  }
+
+  {
+    // What an in-between frame takes from its real frame instead of making
+    // its own (the sun shadow map): only with the switch, only what the real
+    // frame of its own game frame made, and only while that is what is held.
+    fi::RealFrameShare share;
+    // The switch off: every frame makes its own.
+    CHECK(share.begin(10, 5, false, false, false) && !share.taken); // real frame, game frame 5
+    CHECK(share.begin(11, 5, true, false, true) && !share.taken);   // its in-between frame
+    // On: the real frame makes it, each of its in-between frames takes it,
+    // at every pass.
+    share = {};
+    CHECK(share.begin(20, 7, false, true, false) && !share.taken);
+    CHECK(!share.begin(20, 7, false, true, true) && !share.taken); // the real frame's second pass
+    CHECK(share.begin(21, 7, true, true, true) && share.taken);
+    CHECK(!share.begin(21, 7, true, true, true) && share.taken); // a later pass of the same frame
+    CHECK(share.begin(22, 7, true, true, true) && share.taken);  // the second step at 120 Hz
+    // The next game frame's real frame makes its own again.
+    CHECK(share.begin(30, 8, false, true, true) && !share.taken);
+    CHECK(share.begin(31, 8, true, true, true) && share.taken);
+    // What the real frame made is not usable (no map: the sun too low): its
+    // in-between frame makes its own, and the step after it must not take
+    // that for the real frame's.
+    CHECK(share.begin(40, 9, false, true, true) && !share.taken);
+    CHECK(share.begin(41, 9, true, true, false) && !share.taken);
+    CHECK(share.begin(42, 9, true, true, true) && !share.taken);
+    // An in-between frame whose real frame was not begun here (another game
+    // frame's is held) makes its own.
+    CHECK(share.begin(50, 10, false, true, true) && !share.taken);
+    CHECK(share.begin(61, 11, true, true, true) && !share.taken);
   }
 
   if (g_failures == 0)
