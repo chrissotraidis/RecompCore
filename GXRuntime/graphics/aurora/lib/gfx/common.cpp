@@ -2878,7 +2878,9 @@ static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& pa
   static post_fx::SunMap sunMap;
 #ifdef AURORA_ENABLE_GXCORE
   if (post_fx::sun_shadow_map_enabled() && efbPass && passInfo.msaaSamples == 1) {
-    const bool first = sunMapShare.begin(frameKey, frame.gameFrame, frame_interp::encoding_interpolated(),
+    // The real frame and its in-between frames are one packet: its frameId, set when recording begins. (Its
+    // gameFrame is set when recording ends, after the real frame's first passes may have been encoded.)
+    const bool first = sunMapShare.begin(frameKey, frame.frameId, frame_interp::encoding_interpolated(),
                                          post_fx::sun_map_reuse(), sunMap.valid);
     if (first && !sunMapShare.taken)
       sunMap = post_fx::sun_map(frame_camera(frame, frameKey));
