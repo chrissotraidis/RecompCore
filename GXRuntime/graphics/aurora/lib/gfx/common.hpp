@@ -252,6 +252,9 @@ void gpu_synchronize();
 // On the render worker: every deferred present still waiting, now, in order
 // (before the swapchain they were made for is reconfigured).
 void flush_deferred_presents();
+// At shutdown: drops the deferred presents still waiting, on the render worker after everything
+// queued, and waits for it. Their callbacks draw ImGui and RmlUi, so this goes before those shut down.
+void drop_deferred_presents();
 void after_present() noexcept;
 // Rendering fell behind: fewer in-between frames for a while (frame_interp::note_overload).
 void note_render_overload(double waitMs) noexcept;
