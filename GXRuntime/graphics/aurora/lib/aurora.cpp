@@ -215,7 +215,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 
 void shutdown() noexcept {
 #ifdef AURORA_ENABLE_GX
-  gfx::render_worker::synchronize();
+  // The worker's idle hook still presents held frames, which draw ImGui (the FPS counter) and
+  // RmlUi: drop them before those shut down (bluewake#656, a SIGSEGV in ImGui_ImplWGPU_RenderDrawData).
+  gfx::drop_deferred_presents();
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown();
 #endif

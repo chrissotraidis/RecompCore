@@ -3708,6 +3708,11 @@ void gpu_synchronize() { render_worker::synchronize(); }
 
 void flush_deferred_presents() { run_deferred_present(); }
 
+void drop_deferred_presents() {
+  render_worker::enqueue_work([] { g_deferredPresents.clear(); });
+  render_worker::synchronize();
+}
+
 void note_render_overload(double waitMs) noexcept {
   frame_interp::note_overload(frame_interp::OverloadCause::LateDrawable, waitMs);
 }
