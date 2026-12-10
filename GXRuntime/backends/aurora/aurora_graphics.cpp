@@ -398,8 +398,8 @@ bool g_fifo_worker_idle = true;
 // runs once per guest FIFO write; signalling a worker that is already awake
 // cost 2.1% of the game thread in pthread_cond_signal (iOS simulator sample).
 bool g_fifo_worker_sleeping = false;
-std::uint64_t g_fifo_appended = 0;
-std::uint64_t g_fifo_parsed = 0;
+std::atomic<std::uint64_t> g_fifo_appended{0};
+std::atomic<std::uint64_t> g_fifo_parsed{0};
 
 // Aurora records a frame into a packet that exists only between begin_frame and
 // end_frame, and aurora_backend_present() runs both ends in one function: the
@@ -597,7 +597,7 @@ void g_fifo_worker_main() {
                 return;
             g_fifo_work_pending = false;
             batch.swap(g_fifo_handoff);
-            parsed = g_fifo_appended;
+            parsed = g_fifo_appended.load(std::memory_order_acquire);
         }
         // A slow batch holds the game thread at its next draw-done; say what
         // the worker made in it (pipelines, decoded textures) so the cause
@@ -662,7 +662,7 @@ void g_fifo_worker_main() {
         }
         {
             std::lock_guard<std::mutex> lock(g_fifo_worker_mutex);
-            g_fifo_parsed = parsed;
+            g_fifo_parsed.store(parsed, std::memory_order_release);
             if (!g_fifo_work_pending)
                 g_fifo_worker_idle = true;
         }
@@ -713,7 +713,7 @@ void g_fifo_worker_start() {
 // destroys it calls std::terminate: every rendered run of this worker before
 // this existed ended in SIGABRT after a normal guest stop (measured 2026-09-22),
 // and a batch in flight during device teardown is a use-after-free on top of it.
-void g_fifo_publish_local();
+std::uint64_t g_fifo_publish_local();
 
 void g_fifo_worker_stop_and_join() {
     g_fifo_publish_local();
@@ -750,15 +750,17 @@ constexpr std::size_t kFifoLocalBatch = 1024u;
 std::uint8_t g_fifo_local[kFifoLocalBatch + 8u];
 std::size_t g_fifo_local_size = 0;
 
-void g_fifo_publish_local() {
+std::uint64_t g_fifo_publish_local() {
     if (g_fifo_local_size == 0)
-        return;
+        return g_fifo_appended.load(std::memory_order_acquire);
     bool wake;
+    std::uint64_t appended;
     {
         std::lock_guard<std::mutex> lock(g_fifo_worker_mutex);
         g_fifo_handoff.insert(g_fifo_handoff.end(), g_fifo_local,
                               g_fifo_local + g_fifo_local_size);
-        ++g_fifo_appended;
+        appended = g_fifo_appended.load(std::memory_order_relaxed) + 1u;
+        g_fifo_appended.store(appended, std::memory_order_release);
         g_fifo_work_pending = true;
         g_fifo_worker_idle = false;
         wake = g_fifo_worker_sleeping;
@@ -766,6 +768,7 @@ void g_fifo_publish_local() {
     g_fifo_local_size = 0;
     if (wake)
         g_fifo_worker_cv.notify_one();
+    return appended;
 }
 
 // DOL_GX_FIFO_BATCH=N publishes every N bytes instead of kFifoLocalBatch, so
@@ -826,17 +829,17 @@ static void g_fifo_drain_impl() {
         }
         return;
     }
-    const std::uint64_t target = g_fifo_appended;
-    if (g_fifo_worker_idle && g_fifo_parsed >= target)
+    const std::uint64_t target = g_fifo_appended.load(std::memory_order_acquire);
+    if (g_fifo_worker_idle && g_fifo_parsed.load(std::memory_order_acquire) >= target)
         return;
     g_fifo_work_pending = true;
     g_fifo_worker_cv.notify_one();
     for (;;) {
         g_fifo_worker_idle_cv.wait(lock, [target] {
-            return (g_fifo_worker_idle && g_fifo_parsed >= target) ||
+            return (g_fifo_worker_idle && g_fifo_parsed.load(std::memory_order_acquire) >= target) ||
                    g_worker_waiting_present;
         });
-        if (g_fifo_worker_idle && g_fifo_parsed >= target)
+        if (g_fifo_worker_idle && g_fifo_parsed.load(std::memory_order_acquire) >= target)
             return;
         if (g_presents_done != g_present_wait_seen) {
             // Already presented for this stop; the worker is waking up.
@@ -1852,17 +1855,16 @@ void aurora_backend_gx_flush(void) {
 }
 
 // The stream position a draw-done is deferred to. Publishing here is what gives
-// the worker this frame to translate: the host records the position at
-// GXDrawDone's return, then compares it with the parsed count on each turn
-// instead of standing still until the stream has been translated.
+// the worker this frame to translate: the host records the appended stream
+// position at GXDrawDone's return, then compares it with the parsed count on
+// each turn instead of standing still until the stream has been translated.
 u32 aurora_backend_gx_position(void) {
 #if GXRUNTIME_HAS_AURORA_RECOMP
     if (!gx_aurora::g_initialized || !gx_aurora::g_shadow_frontend_enabled ||
-        !gx_aurora::g_fifo_worker_started ||
+        !gx_aurora::g_fifo_worker_started || gx_aurora::g_trace_armed ||
         gx_aurora::g_shadow_frontend_failed.load(std::memory_order_relaxed))
         return 0u;
-    gx_aurora::g_fifo_publish_local();
-    return static_cast<u32>(gx_aurora::g_fifo_parsed);
+    return static_cast<u32>(gx_aurora::g_fifo_publish_local());
 #else
     return 0u;
 #endif
@@ -1870,7 +1872,11 @@ u32 aurora_backend_gx_position(void) {
 
 u32 aurora_backend_gx_parsed(void) {
 #if GXRUNTIME_HAS_AURORA_RECOMP
-    return static_cast<u32>(gx_aurora::g_fifo_parsed);
+    if (!gx_aurora::g_initialized || !gx_aurora::g_shadow_frontend_enabled ||
+        !gx_aurora::g_fifo_worker_started || gx_aurora::g_trace_armed ||
+        gx_aurora::g_shadow_frontend_failed.load(std::memory_order_relaxed))
+        return 0u;
+    return static_cast<u32>(gx_aurora::g_fifo_parsed.load(std::memory_order_acquire));
 #else
     return 0u;
 #endif
@@ -1882,7 +1888,8 @@ bool aurora_backend_gx_service(void) {
 #if GXRUNTIME_HAS_AURORA_RECOMP
     if (!gx_aurora::g_initialized || !gx_aurora::g_gx_core_enabled)
         return false;
-    if (!gx_aurora::g_display_copy_pending.exchange(false, std::memory_order_relaxed))
+    if (!gx_aurora::g_display_copy_pending.load(std::memory_order_relaxed) ||
+        !gx_aurora::g_display_copy_pending.exchange(false, std::memory_order_acq_rel))
         return false;
     aurora_backend_present();
     return true;

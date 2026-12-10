@@ -108,6 +108,7 @@ void dol_platform_gx_flush(void);
 // path has buffered, so a backend with a worker has the frame to translate;
 // zero means none of them can (no worker, a traced frame, a headless build)
 // and the host must keep its drain.
+#define DOL_PLATFORM_GX_STREAM_POSITION 1
 u32 dol_platform_gx_position(void);
 u32 dol_platform_gx_parsed(void);
 // The present the worker stopped at, served once per turn.

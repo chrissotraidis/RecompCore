@@ -136,11 +136,18 @@ if(GXRUNTIME_ENABLE_AURORA)
 endif()
 
 if(BUILD_TESTING)
+    enable_language(CXX)
     add_executable(gxruntime_tests
         tests/runtime_tests.c
     )
     target_link_libraries(gxruntime_tests PRIVATE GXRuntime::runtime)
     add_test(NAME gxruntime_tests COMMAND gxruntime_tests)
+    add_executable(gxruntime_gx_fifo_position_test
+        tests/gx_fifo_position_test.cpp
+    )
+    target_compile_features(gxruntime_gx_fifo_position_test PRIVATE cxx_std_20)
+    target_link_libraries(gxruntime_gx_fifo_position_test PRIVATE GXRuntime::runtime)
+    add_test(NAME gxruntime_gx_fifo_position_test COMMAND gxruntime_gx_fifo_position_test)
     foreach(_variant IN ITEMS plain global)
         add_executable(gxruntime_guest_memory_${_variant}_test tests/guest_memory_bounds_test.c)
         target_link_libraries(gxruntime_guest_memory_${_variant}_test PRIVATE GXRuntime::runtime)
