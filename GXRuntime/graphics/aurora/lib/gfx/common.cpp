@@ -421,12 +421,16 @@ struct DeferredPresent {
   int step = 0;           // the in-between frame's step, or -1 for the real frame
 };
 // DOL_AURORA_PRESENT_LOG=1: a line per present (debug), what and when.
-static const bool g_presentLog = [] {
-  const char* env = std::getenv("DOL_AURORA_PRESENT_LOG");
-  return env != nullptr && env[0] == '1';
-}();
+// Read at the first use, not as the library loads: on Android launch.env is applied after that.
+static bool present_log() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("DOL_AURORA_PRESENT_LOG");
+    return env != nullptr && env[0] == '1';
+  }();
+  return enabled;
+}
 static void log_present(const char* kind, uint64_t gameFrame, int step, PresentClock::time_point due) {
-  if (!g_presentLog)
+  if (!present_log())
     return;
   const auto now = PresentClock::now();
   const auto ms = [](PresentClock::duration d) {
@@ -1846,7 +1850,7 @@ void end_frame(EndFrameCallback callback) {
   frame.interpSteps = frame_interp::frame_steps();
   if (frame.interpolate)
     frame_interp::camera_steps(frame.cameraSteps.data());
-  if (frame_interp::tracing() || g_presentLog ||
+  if (frame_interp::tracing() || present_log() ||
       (frame.interpolate && frame_interp::dump_frame(frame_interp::game_frame_number()))) {
     Log.info("In-between data for game frame {}: {} bytes of constants and {} of vertices, {} blocks did not fit; "
              "frame uniforms {} bytes, vertices {}, indices {}, draws {} ({} merged)",
@@ -3590,7 +3594,7 @@ static void present_steps(FramePacket& frame, size_t frameSlot, wgpu::CommandEnc
     const auto buffer = between.Finish();
     g_queue.Submit(1, &buffer);
     webgpu::gpu_prof::after_submit();
-    if (g_presentLog)
+    if (present_log())
       std::fprintf(stderr, "[encode-took] step=%d %.2f\n", step,
                    std::chrono::duration<double, std::milli>(PresentClock::now() - encodeStart).count());
     if (dump) {
@@ -3658,7 +3662,7 @@ static void present_deferred(DeferredPresent& present, const char* kind) {
   auto encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
   const auto start = PresentClock::now();
   present.callback(encoder);
-  if (g_presentLog)
+  if (present_log())
     std::fprintf(stderr, "[present-took] %.2f\n",
                  std::chrono::duration<double, std::milli>(PresentClock::now() - start).count());
   webgpu::set_present_source_override(nullptr);
@@ -3722,7 +3726,7 @@ static std::atomic<unsigned long long> g_shownFrames{0};
 void after_present() noexcept {
   const uint64_t present = g_shownFrames.fetch_add(1, std::memory_order_relaxed) + 1;
   const auto now = PresentClock::now();
-  if (g_presentLog) {
+  if (present_log()) {
     std::fprintf(stderr, "[display-timing] present=%llu us=%llu\n",
         static_cast<unsigned long long>(present),
         static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count()));
