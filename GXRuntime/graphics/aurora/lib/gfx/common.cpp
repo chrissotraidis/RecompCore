@@ -452,6 +452,7 @@ static void present_held(wgpu::CommandEncoder& encoder, const EndFrameCallback& 
 static void upload_interp_data(size_t frameSlot);
 static void present_steps(FramePacket& frame, size_t frameSlot, wgpu::CommandEncoder& encoder,
                           const EndFrameCallback& callback, int steps);
+static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback);
 static void flush_presents_from(const webgpu::TextureWithSampler* first, const webgpu::TextureWithSampler* last);
 static constexpr auto MaxPacingSample = std::chrono::milliseconds{250};
 static constexpr uint32_t PacingEmaWeight = 8;
@@ -1914,12 +1915,20 @@ void end_frame(EndFrameCallback callback) {
     const int steps = packet.interpSteps;
     bool interpolate = false;
     bool hold = false;
+    // DOL_AURORA_PRESENT_BEAT=1 (opt-in): without in-between frames, presents a steady 1/30 s apart.
+    static const bool steadyBeat = [] {
+      const char* env = std::getenv("DOL_AURORA_PRESENT_BEAT");
+      return env != nullptr && env[0] == '1';
+    }();
+    bool onBeat = false;
     if (presents) {
       const bool periodKnown = note_game_frame_end();
       interpolate = packet.interpolate && callback && periodKnown;
       // In-between frames on, but nothing in this frame to blend (a still
       // scene, a menu, a cut): the same cadence (present_held).
       hold = !interpolate && callback && periodKnown && frame_interp::enabled();
+      // Not while frames come faster than the game's rate (a load's fast-forward).
+      onBeat = steadyBeat && callback && periodKnown && !frame_interp::enabled();
     }
     // DOL_AURORA_FRAME_INTERP_ABLATE (diagnostic, for attributing Smooth
     // Motion's cost): "match" keeps the helper's matching and blending but
@@ -1972,7 +1981,10 @@ void end_frame(EndFrameCallback callback) {
     } else if (callback) {
       if (presents)
         g_heldShown = false;
-      callback(encoder);
+      if (onBeat)
+        present_on_beat(encoder, callback);
+      else
+        callback(encoder);
     }
     release_interp_staging(frameSlot);
     g_frameSlots.release(frameSlot);
@@ -3652,6 +3664,35 @@ static void present_held(wgpu::CommandEncoder& encoder, const EndFrameCallback& 
   steps = std::clamp(steps, 1, frame_interp::kMaxSteps);
   defer_present(PresentClock::now() + step_offset(steps, steps), &g_heldFrame, callback);
   g_lastDue = {};
+}
+
+// A frame shown on the next beat of a steady 30 a second, instead of when the render worker got to it. The game
+// keeps its average rate, but each frame is ready some milliseconds early or late, and at 60 Hz that decides which
+// refresh it lands on. The GPU gets the frame's work first, so the wait doesn't delay it. A late frame is shown at
+// once and the beat goes on from it, so a game below full speed waits for nothing; a beat that keeps frames waiting
+// creeps earlier again, and none waits longer than MaxWait.
+static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback) {
+  ZoneScopedN("Present on the beat");
+  static constexpr std::chrono::nanoseconds Period{33'366'667}; // two NTSC fields
+  static constexpr std::chrono::nanoseconds Creep{50'000};
+  static constexpr std::chrono::milliseconds MaxWait{16};
+  static PresentClock::time_point beat{};
+  webgpu::gpu_prof::frame_end(encoder);
+  {
+    const wgpu::CommandBufferDescriptor descriptor{.label = "Frame command buffer"};
+    const auto buffer = encoder.Finish(&descriptor);
+    g_queue.Submit(1, &buffer);
+  }
+  webgpu::gpu_prof::after_submit();
+  after_submit();
+  const auto now = PresentClock::now();
+  beat = std::clamp<PresentClock::time_point>(beat + Period - Creep, now, now + MaxWait);
+  if (present_log())
+    std::fprintf(stderr, "[present-beat] wait=%.2f\n", std::chrono::duration<double, std::milli>(beat - now).count());
+  std::this_thread::sleep_until(beat);
+  static constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Present encoder"};
+  auto present = g_device.CreateCommandEncoder(&EncoderDescriptor);
+  callback(present);
 }
 
 static void present_deferred(DeferredPresent& present, const char* kind) {
