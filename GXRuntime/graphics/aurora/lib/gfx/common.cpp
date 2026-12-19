@@ -45,6 +45,11 @@
 
 #include "tracy/Tracy.hpp"
 
+#ifdef __ANDROID__
+#include <android/choreographer.h>
+#include <android/looper.h>
+#endif
+
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
 
@@ -452,7 +457,7 @@ static void present_held(wgpu::CommandEncoder& encoder, const EndFrameCallback& 
 static void upload_interp_data(size_t frameSlot);
 static void present_steps(FramePacket& frame, size_t frameSlot, wgpu::CommandEncoder& encoder,
                           const EndFrameCallback& callback, int steps);
-static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback);
+static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback, bool onRefresh);
 static void flush_presents_from(const webgpu::TextureWithSampler* first, const webgpu::TextureWithSampler* last);
 static constexpr auto MaxPacingSample = std::chrono::milliseconds{250};
 static constexpr uint32_t PacingEmaWeight = 8;
@@ -1915,10 +1920,11 @@ void end_frame(EndFrameCallback callback) {
     const int steps = packet.interpSteps;
     bool interpolate = false;
     bool hold = false;
-    // DOL_AURORA_PRESENT_BEAT=1 (opt-in): without in-between frames, presents a steady 1/30 s apart.
-    static const bool steadyBeat = [] {
+    // DOL_AURORA_PRESENT_BEAT (opt-in): without in-between frames, 1 presents a steady 1/30 s apart, and 2 on
+    // the display's refreshes (Android; elsewhere the same as 1).
+    static const int steadyBeat = [] {
       const char* env = std::getenv("DOL_AURORA_PRESENT_BEAT");
-      return env != nullptr && env[0] == '1';
+      return env != nullptr && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
     }();
     bool onBeat = false;
     if (presents) {
@@ -1928,7 +1934,7 @@ void end_frame(EndFrameCallback callback) {
       // scene, a menu, a cut): the same cadence (present_held).
       hold = !interpolate && callback && periodKnown && frame_interp::enabled();
       // Not while frames come faster than the game's rate (a load's fast-forward).
-      onBeat = steadyBeat && callback && periodKnown && !frame_interp::enabled();
+      onBeat = steadyBeat != 0 && callback && periodKnown && !frame_interp::enabled();
     }
     // DOL_AURORA_FRAME_INTERP_ABLATE (diagnostic, for attributing Smooth
     // Motion's cost): "match" keeps the helper's matching and blending but
@@ -1982,7 +1988,7 @@ void end_frame(EndFrameCallback callback) {
       if (presents)
         g_heldShown = false;
       if (onBeat)
-        present_on_beat(encoder, callback);
+        present_on_beat(encoder, callback, steadyBeat == 2);
       else
         callback(encoder);
     }
@@ -3666,12 +3672,90 @@ static void present_held(wgpu::CommandEncoder& encoder, const EndFrameCallback& 
   g_lastDue = {};
 }
 
+// The display's refreshes, as Android signals them to apps: a frame handed over at a signal has until the next one for
+// its GPU work, and is then shown a fixed time later. Times are on PresentClock's clock.
+struct DisplayBeat {
+  PresentClock::time_point signal{};
+  std::chrono::nanoseconds period{};
+};
+
+#ifdef __ANDROID__
+static std::mutex g_displayBeatMutex;
+static DisplayBeat g_displayBeat; // under g_displayBeatMutex
+
+static void on_display_signal(int64_t frameTimeNs, void* data) {
+  // The shortest of the last gaps: a late callback skips signals, and the refresh rate can change.
+  static std::array<std::chrono::nanoseconds, 8> gaps{};
+  static size_t next = 0;
+  const PresentClock::time_point signal{std::chrono::nanoseconds{frameTimeNs}};
+  {
+    std::lock_guard lock{g_displayBeatMutex};
+    const std::chrono::nanoseconds gap = signal - g_displayBeat.signal;
+    if (gap > std::chrono::milliseconds{4}) {
+      gaps[next++ % gaps.size()] = gap;
+      g_displayBeat = {signal, next < gaps.size() ? std::chrono::nanoseconds{} : *std::ranges::min_element(gaps)};
+    }
+  }
+  AChoreographer_postFrameCallback64(static_cast<AChoreographer*>(data), on_display_signal, data);
+}
+#endif
+
+// The last signal, or nothing when there is none from the last quarter second.
+static std::optional<DisplayBeat> display_beat() {
+#ifdef __ANDROID__
+  static std::once_flag started;
+  std::call_once(started, [] {
+    std::thread([] {
+      ALooper_prepare(0);
+      AChoreographer* choreographer = AChoreographer_getInstance();
+      if (choreographer == nullptr)
+        return;
+      AChoreographer_postFrameCallback64(choreographer, on_display_signal, choreographer);
+      while (true)
+        ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+    }).detach();
+  });
+  std::lock_guard lock{g_displayBeatMutex};
+  if (g_displayBeat.period > std::chrono::nanoseconds{} &&
+      PresentClock::now() - g_displayBeat.signal < std::chrono::milliseconds{250})
+    return g_displayBeat;
+#endif
+  return std::nullopt;
+}
+
+// When to hand over a frame that is ready now, so each frame is held for the same number of refreshes. Frames keep
+// their distance from the last one's refresh while they are ready in time. A late one goes out at once, and the next
+// ones count from the refresh it can still make. The game runs a little slower than half of 60 Hz, so about every 17
+// seconds one frame is held for a refresh more.
+static PresentClock::time_point next_refresh_beat(PresentClock::time_point now, const DisplayBeat& display) {
+  static constexpr std::chrono::nanoseconds GameFrame{33'366'667};
+  static constexpr std::chrono::milliseconds AfterSignal{1};
+  static constexpr std::chrono::milliseconds MaxWait{25};
+  static PresentClock::time_point last{};
+  const std::chrono::nanoseconds period = display.period;
+  const PresentClock::time_point origin = display.signal + AfterSignal;
+  const auto refresh = [&](PresentClock::time_point time) { // the nearest one
+    return origin + period * std::llround(double((time - origin).count()) / double(period.count()));
+  };
+  const auto perFrame = std::max<int64_t>(1, std::llround(double(GameFrame.count()) / double(period.count())));
+  auto target = refresh(last + period * perFrame);
+  while (target > now + MaxWait)
+    target -= period;
+  if (target >= now) {
+    last = target;
+    return target;
+  }
+  // Within the first third of a refresh the GPU can still finish in time for it; after that, the next one.
+  last = refresh(now + period / 6);
+  return now;
+}
+
 // A frame shown on the next beat of a steady 30 a second, instead of when the render worker got to it. The game
 // keeps its average rate, but each frame is ready some milliseconds early or late, and at 60 Hz that decides which
 // refresh it lands on. The GPU gets the frame's work first, so the wait doesn't delay it. A late frame is shown at
 // once and the beat goes on from it, so a game below full speed waits for nothing; a beat that keeps frames waiting
 // creeps earlier again, and none waits longer than MaxWait.
-static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback) {
+static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallback& callback, bool onRefresh) {
   ZoneScopedN("Present on the beat");
   static constexpr std::chrono::nanoseconds Period{33'366'667}; // two NTSC fields
   static constexpr std::chrono::nanoseconds Creep{50'000};
@@ -3686,9 +3770,13 @@ static void present_on_beat(wgpu::CommandEncoder& encoder, const EndFrameCallbac
   webgpu::gpu_prof::after_submit();
   after_submit();
   const auto now = PresentClock::now();
-  beat = std::clamp<PresentClock::time_point>(beat + Period - Creep, now, now + MaxWait);
+  const auto display = onRefresh ? display_beat() : std::nullopt;
+  beat = display ? next_refresh_beat(now, *display)
+                 : std::clamp<PresentClock::time_point>(beat + Period - Creep, now, now + MaxWait);
   if (present_log())
-    std::fprintf(stderr, "[present-beat] wait=%.2f\n", std::chrono::duration<double, std::milli>(beat - now).count());
+    std::fprintf(stderr, "[present-beat] wait=%.2f refresh_ms=%.2f\n",
+                 std::chrono::duration<double, std::milli>(beat - now).count(),
+                 display ? std::chrono::duration<double, std::milli>(display->period).count() : 0.0);
   std::this_thread::sleep_until(beat);
   static constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Present encoder"};
   auto present = g_device.CreateCommandEncoder(&EncoderDescriptor);
